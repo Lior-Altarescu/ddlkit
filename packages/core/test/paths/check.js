@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { buildSchema, parseExpression } from "../../dist/index.js";
+const [id, image] = process.argv.slice(2),
+  pg = image.startsWith("postgres:"),
+  dialect = pg ? "postgresql" : "mysql",
+  target = { dialect, version: image.split(":")[1] };
+function sql(input) {
+  const client = pg
+    ? ["psql", "-U", "postgres", "-XqAt", "-v", "ON_ERROR_STOP=1"]
+    : ["mysql", "-uroot", "-NBr", "ddl_test"];
+  return execFileSync("docker", ["exec", "-i", id, ...client], {
+    input,
+    encoding: "utf8",
+    stdio: "pipe",
+  }).trim();
+}
+const ddl = readFileSync("complex/path-" + dialect + ".sql", "utf8");
+const g = buildSchema(ddl, target).dependencyGraph;
+const chain = g.dependentsOf(g.column("documents", "metadata").id);
+assert.deepEqual(
+  chain.map((n) => n.name),
+  [
+    ...(pg
+      ? ["path", "lower", "digest", "encode"]
+      : ["$.path", "LOWER", "SHA2"]),
+    "path_sha",
+    "idx_path_sha",
+  ],
+);
+assert.equal(chain[0].path.segments[1].name, "path");
+sql(ddl);
+const index = sql(
+  pg
+    ? `SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey) WHERE i.indexrelid='idx_path_sha'::regclass;`
+    : `SELECT column_name FROM information_schema.statistics WHERE table_schema=database() AND table_name='documents' AND index_name='idx_path_sha';`,
+);
+assert.equal(index, chain.at(-2).name);
+const doc = { path: "A/B", files: [{ "a.b": "first" }, { "a.b": "second" }] };
+sql(`INSERT INTO documents(metadata) VALUES ('${JSON.stringify(doc)}');`);
+const cases = pg
+  ? [
+      ["metadata -> 'files' -> 0 ->> 'a.b'", "first"],
+      ["metadata #>> '{files,0,a.b}'", "first"],
+      ["metadata #>> ARRAY['files','1','a.b']::text[]", "second"],
+      ["jsonb_extract_path_text(metadata,'files','0','a.b')", "first"],
+      ["jsonb_path_query_first(metadata, '$.files[last].\"a.b\"')", '"second"'],
+      ["metadata['files'][0]['a.b']", '"first"'],
+    ]
+  : [
+      ["metadata ->> '$.files[0].\"a.b\"'", "first"],
+      ["JSON_EXTRACT(metadata,'$.files[last].\"a.b\"')", '"second"'],
+      ["JSON_EXTRACT(metadata,'$.files[*].\"a.b\"')", '["first", "second"]'],
+    ];
+// Interpret just the fixture steps independently, using the parser's actual segments.
+function readSteps(tree) {
+  const source = tree.left ?? tree.operand;
+  let values = source?.jsonPaths ? readSteps(source) : [doc];
+  for (const step of tree.jsonPaths[0].segments.slice(1)) {
+    switch (step.kind) {
+      case "Property":
+        values = values.map((x) => x[step.name]);
+        break;
+      case "KeyOrIndex":
+        values = values.map((x) => x[step.value]);
+        break;
+      case "ArrayIndex":
+        values = values.map((x) => x.at(step.index));
+        break;
+      case "FromEnd":
+        values = values.map((x) => x.at(-1 - step.offset));
+        break;
+      case "Wildcard":
+        values = values.flat();
+        break;
+      default:
+        assert.fail(step.kind);
+    }
+  }
+  return values;
+}
+for (const [expr, expected] of cases) {
+  const tree = parseExpression(expr, target);
+  assert.ok(tree.jsonPaths?.length, expr);
+  const actual = sql("SELECT " + expr + " FROM documents;");
+  assert.equal(actual, expected, expr);
+  const parsed = readSteps(tree);
+  assert.deepEqual(
+    parsed,
+    actual.startsWith("[")
+      ? JSON.parse(actual)
+      : [actual.startsWith('"') ? JSON.parse(actual) : actual],
+    expr,
+  );
+}
+if (pg)
+  assert.equal(
+    sql(`SELECT '{"files":{"0":{"a.b":"key"}}}'::jsonb #>> '{files,0,a.b}';`),
+    "key",
+  );
+function check(value) {
+  const expected = createHash("sha256")
+    .update(value.toLowerCase())
+    .digest("hex");
+  assert.equal(sql("SELECT path_sha FROM documents;"), expected);
+}
+check(doc.path);
+for (const [field, value] of [
+  ["other", "unchanged"],
+  ["path", "NEW"],
+]) {
+  sql(
+    "UPDATE documents SET metadata=" +
+      (pg
+        ? `jsonb_set(metadata,'{${field}}','"${value}"')`
+        : `JSON_SET(metadata,'$.${field}','${value}')`) +
+      ";",
+  );
+  check(field === "path" ? value : doc.path);
+}
+assert.throws(
+  () => sql("ALTER TABLE documents DROP COLUMN metadata;"),
+  (err) => /path_sha|generated column/i.test(err.stderr),
+);
+sql("ALTER TABLE documents DROP COLUMN path_sha;");
+assert.equal(
+  sql(
+    pg
+      ? "SELECT count(*) FROM pg_indexes WHERE indexname='idx_path_sha';"
+      : "SELECT count(*) FROM information_schema.statistics WHERE table_schema=database() AND table_name='documents' AND index_name='idx_path_sha';",
+  ),
+  "0",
+);
+console.log(
+  "Passed",
+  image,
+  cases.length,
+  "nested expressions, hash updates, blocked source drop and index removal",
+);
+const nested = pg
+  ? `metadata #>> '{files,0,a.b}'`
+  : `JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.files[0]."a.b"'))`;
+const extra = `CREATE TABLE nested_docs(metadata ${pg ? "jsonb" : "JSON"}, extracted VARCHAR(80) GENERATED ALWAYS AS (${nested}) STORED);
+CREATE INDEX by_extracted ON nested_docs(extracted);`;
+const graph = buildSchema(extra, target).dependencyGraph;
+const downstream = graph.dependentsOf(
+  graph.column("nested_docs", "metadata").id,
+);
+assert.deepEqual(
+  downstream.slice(-2).map((n) => n.name),
+  ["extracted", "by_extracted"],
+);
+const selected = readSteps({ jsonPaths: [downstream[0].path] });
+assert.deepEqual(selected, ["first"]);
+assert.equal(
+  sql(
+    extra +
+      `INSERT INTO nested_docs(metadata) VALUES ('${JSON.stringify(doc)}'); SELECT extracted FROM nested_docs;`,
+  ),
+  selected[0],
+);
+console.log("Verified nested generated column and graph on", image);
+import { advanced, functions } from "./advanced.js";
+advanced(sql, target, image);
+functions(sql, target, image);

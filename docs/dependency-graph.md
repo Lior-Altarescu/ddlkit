@@ -1,0 +1,48 @@
+# Trace dependencies in both directions
+
+A generated column can hide a dependency that an index definition alone cannot show. Build the final schema, locate a source column and follow the links to its consumers.
+
+```js
+import { buildSchema } from "sql-ddl-kit";
+
+const { dependencyGraph: graph } = buildSchema(`
+  CREATE TABLE documents (
+    metadata JSON NOT NULL,
+    path_sha CHAR(64) GENERATED ALWAYS AS (
+      SHA2(LOWER(metadata ->> '$.path'), 256)
+    ) VIRTUAL,
+    INDEX idx_path_sha (path_sha)
+  );
+`, { dialect: "mysql", version: "26.10" });
+
+const source = graph.column("documents", "metadata");
+if (!source) throw new Error("Missing column");
+const affected = graph.dependentsOf(source.id);
+const index = affected.find(node => node.kind === "Index");
+if (!index) throw new Error("Missing index");
+
+console.log(JSON.stringify({
+  downstream: affected.map(node => node.name),
+  upstream: graph.dependenciesOf(index.id).map(node => node.name)
+}));
+```
+
+```json
+{
+  "downstream": ["$.path", "LOWER", "SHA2", "path_sha", "idx_path_sha"],
+  "upstream": ["path_sha", "SHA2", "LOWER", "$.path", "metadata"]
+}
+```
+
+## Reading the result
+
+Edges run from an input to its consumer. Both helpers traverse transitively in breadth-first order, returning each reachable node once. A branched result is a set of affected nodes in traversal order. Adjacent entries need not connect directly. Inspect `graph.edges` for direct links.
+
+- Use `graph.column(["sales", "documents"], "metadata")` for a qualified name.
+- Keep IDs local to a single build. Two calls with the same name can be different nodes.
+- JSON serialization retains nodes and edges. Rebuild the schema to recover lookup methods.
+- A dynamic path can depend on both a document and the expression that builds its path. The actual key can vary by row.
+
+The graph covers generated expressions, checks, defaults, indexes, keys and supported views. Verify external dependencies and server cascade rules before deleting an object.
+
+[All guides](README.md) · [MySQL graph](../packages/core/examples/documents.dependencies.json) · [PostgreSQL graph](../packages/core/examples/documents.postgresql.dependencies.json)
